@@ -75,6 +75,9 @@ class InspectConfig(BaseModel):
     refine_d_factor: float = 0.5
     refine_step_px: int = 2
     refine_fine_step_px: int = 1
+    refine_edge_weight: float = 0.75
+    refine_grad_weight: float = 0.25
+    refine_offset_penalty: float = 1e-4
     erode_px: int = 2
 
     # S4: Presence Engine
