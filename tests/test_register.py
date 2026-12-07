@@ -10,7 +10,7 @@ import numpy as np
 
 from cad_inspect.config import InspectConfig
 from cad_inspect.preprocess import compute_cad_maps
-from cad_inspect.register import h_plausible, register_case
+from cad_inspect.register import _trimmed_chamfer, h_plausible, register_case
 from cad_inspect.schemas import PartSpec
 
 
@@ -157,3 +157,31 @@ def test_speckle_excluded_from_cad_maps() -> None:
     parts_with_speckle = [*parts, PartSpec(part_id=99, name="speckle", visibility_class="SPECKLE", pixel_area=25)]
     maps = compute_cad_maps(cad, id_map, parts_with_speckle, cfg)
     assert int(maps["scoring_mask"][12, 12]) == 0
+
+
+def test_exclude_bottom_default_off_and_optional_override() -> None:
+    cad, id_map, parts, _, _ = _make_synthetic_scene()
+    cfg_default = InspectConfig()
+    assert cfg_default.exclude_bottom_frac == 0.0
+    maps_def = compute_cad_maps(cad, id_map, parts, cfg_default)
+    assert maps_def["exclusion_zone"].bottom_frac == 0.0
+    assert int(maps_def["scoring_mask"][185, 125]) > 0
+
+    cfg_excl = InspectConfig(exclude_bottom_frac=0.25)
+    maps_excl = compute_cad_maps(cad, id_map, parts, cfg_excl)
+    assert maps_excl["exclusion_zone"].bottom_frac == 0.25
+    assert int(maps_excl["scoring_mask"][185, 125]) == 0
+
+
+def test_trimmed_chamfer_ignores_outliers() -> None:
+    dists = np.array([1.0, 2.0, 2.0, 3.0, 100.0], dtype=np.float32)
+    trimmed = _trimmed_chamfer(dists, 80.0)
+    assert trimmed <= 2.5
+
+
+def test_far_off_viewpoint_returns_failed() -> None:
+    cfg = InspectConfig()
+    cad, id_map, parts, real, _ = _make_synthetic_scene(shift_xy=(0.0, 0.0), rot_deg=45.0, scale=1.0)
+    res, _, _ = register_case(cad, id_map, parts, real, cfg)
+    assert res.status == "FAILED"
+    assert res.selected == "none"

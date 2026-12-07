@@ -25,9 +25,10 @@ class InspectConfig(BaseModel):
     speckle_policy: Literal["not_visible", "uncertain"] = "not_visible"
     sibling_area_bucket_width: float = 1.0
 
-    # S2: Preprocessing & Registration Cascade
+    # S2: Preprocessing & Registration Cascade (C5)
     band_frac: float = 0.03
-    exclude_bottom_frac: float = 0.18
+    exclude_bottom_frac: float = 0.0
+    chamfer_trim_percentile: float = 80.0
     grad_sigma: float = 1.5
     sobel_ksize: int = 3
     canny_low: int = 50
@@ -41,10 +42,14 @@ class InspectConfig(BaseModel):
     ecc_max_iters: int = 150
     ecc_eps: float = 1e-5
     ecc_cc_min: float = 0.25
-    delta_chamfer_min: float = 0.5
+    delta_chamfer_min: float = 0.05
     grad_ncc_min_delta: float = 0.0
     identity_max_chamfer_px: float = 15.0
-    identity_min_grad_ncc: float = 0.08
+    identity_min_grad_ncc: float = 0.15
+    align_abs_max_chamfer_px: float = 25.0
+    align_abs_min_grad_ncc: float = 0.15
+    align_edge_inlier_tol_px: float = 15.0
+    align_abs_min_edge_inlier_frac: float = 0.25
     tier2_mode: Literal["auto", "silhouette", "multistart"] = "auto"
 
     large_shift_px: float = 50.0
@@ -116,6 +121,7 @@ class InspectConfig(BaseModel):
     edge_zero_floor: float = 0.01
     struct_zero_floor: float = 0.15
     min_edge_abs: float = 0.05
+    max_present_residual_frac: float = 0.015
     null_z_present: float = 1.2
     null_z_absent: float = 0.25
     null_z_margin_scale: float = 2.5

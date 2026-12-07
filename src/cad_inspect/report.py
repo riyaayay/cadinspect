@@ -63,7 +63,8 @@ def render_alignment_debug_panel(
     tint[scoring_mask] = (0, 180, 0)
     p1 = cv2.addWeighted(p1, 0.75, tint, 0.25, 0)
     y_excl = alignment.exclusion_zone.y_min
-    cv2.line(p1, (0, y_excl), (w - 1, y_excl), (0, 0, 255), max(2, w // 500))
+    if alignment.exclusion_zone.bottom_frac > 0.0 and y_excl < h:
+        cv2.line(p1, (0, y_excl), (w - 1, y_excl), (0, 0, 255), max(2, w // 500))
     p1[cad_edges] = (0, 255, 255)
 
     p2 = real_bgr.copy()

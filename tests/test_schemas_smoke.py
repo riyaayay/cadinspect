@@ -30,7 +30,7 @@ def test_config_defaults_present() -> None:
     assert cfg.coherence_min == 0.6
     assert cfg.anchor_min_visible == 150
     assert cfg.anchor_min_tiny == 30
-    assert cfg.exclude_bottom_frac == 0.18
+    assert cfg.exclude_bottom_frac == 0.0
     assert cfg.band_frac == 0.03
     assert cfg.null_decoy_count >= 200
     assert cfg.sibling_z_thresh == 3.5

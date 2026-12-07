@@ -725,9 +725,13 @@ def verify_parts(
                     f"(area={part.anchor_area}, coh={part.coherence:.2f}, null_z={null_z:.2f})."
                 )
         else:
-            # VISIBLE verdict logic (C2 + C3)
+            # VISIBLE verdict logic (C2 + C3 + C5 residual gate)
             passes_null = null_z >= config.null_z_present
             passes_edge_abs = s_edge >= config.min_edge_abs
+            max_res_px = config.max_present_residual_frac * max(w_img, h_img)
+            high_residual = st.refine_residual is not None and st.refine_residual > max_res_px
+            if high_residual:
+                flags.append("HIGH_RESIDUAL")
             zero_evidence = s_edge < config.edge_zero_floor and s_struct < config.struct_zero_floor
 
             if is_sibling_split:
@@ -743,19 +747,19 @@ def verify_parts(
                         f"SIBLING_SPLIT low cluster (S_edge={s_edge:.3f} vs max={e_max:.3f}) "
                         f"above null floor (null_z={null_z:.2f}); requires check."
                     )
-            elif passes_null and passes_edge_abs and rel_edge_ok and not is_mad_outlier:
+            elif passes_null and passes_edge_abs and rel_edge_ok and not is_mad_outlier and not high_residual:
                 verdict = "PRESENT"
                 reason = (
                     f"Passes null effect-size (null_z={null_z:.2f}, pct={null_pct:.1f}%) "
                     f"and edge floor (S_edge={s_edge:.3f})."
                 )
-            elif passes_null and is_mad_outlier:
+            elif (passes_null or null_z > config.null_z_absent) and is_mad_outlier:
                 verdict = "UNCERTAIN"
                 flags.append("POSSIBLE_SWAP")
                 reason = (
-                    f"Above null (null_z={null_z:.2f}) but MAD sibling outlier (z={z_val:.2f})."
+                    f"Above absent floor (null_z={null_z:.2f}) but MAD sibling outlier (z={z_val:.2f})."
                 )
-            elif zero_evidence or (null_z <= config.null_z_absent and s_edge < config.min_edge_abs) or (not passes_null and is_mad_outlier):
+            elif zero_evidence or (null_z <= config.null_z_absent and s_edge < config.min_edge_abs) or (null_z <= config.null_z_absent and is_mad_outlier):
                 verdict = "ABSENT"
                 reason = (
                     f"Inside hard-negative null (null_z={null_z:.2f}, pct={null_pct:.1f}%, "
@@ -764,8 +768,8 @@ def verify_parts(
             else:
                 verdict = "UNCERTAIN"
                 reason = (
-                    f"Marginal evidence (null_z={null_z:.2f}, pct={null_pct:.1f}%, "
-                    f"S_edge={s_edge:.3f}); requires visual check."
+                    f"Marginal or high-residual evidence (null_z={null_z:.2f}, pct={null_pct:.1f}%, "
+                    f"S_edge={s_edge:.3f}, res={st.refine_residual}); requires visual check."
                 )
 
         # C4: Confidence from null margin + sibling agreement + alignment quality

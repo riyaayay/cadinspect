@@ -121,16 +121,16 @@ def compute_cad_maps(
     band_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * band_r + 1, 2 * band_r + 1))
     band_mask = cv2.dilate(silhouette, band_kernel)
 
-    if np.any(silhouette):
+    scoring_mask = band_mask.copy()
+    if config.exclude_bottom_frac > 0.0 and np.any(silhouette):
         _, sy, _, sh = cv2.boundingRect(silhouette)
         y_excl_min = sy + int(round((1.0 - config.exclude_bottom_frac) * sh))
         y_excl_max = sy + sh
+        scoring_mask[y_excl_min:, :] = 0
     else:
-        y_excl_min = int(round((1.0 - config.exclude_bottom_frac) * h))
+        y_excl_min = h
         y_excl_max = h
 
-    scoring_mask = band_mask.copy()
-    scoring_mask[y_excl_min:, :] = 0
     scoring_mask[speckle_mask] = 0
     scoring_mask = np.where(scoring_mask > 0, np.uint8(255), np.uint8(0))
 

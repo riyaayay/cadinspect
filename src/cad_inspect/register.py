@@ -121,6 +121,38 @@ def h_plausible(
     return True
 
 
+def _trimmed_chamfer(dists: np.ndarray, trim_pct: float) -> float:
+    """Compute trimmed mean chamfer distance using points <= `trim_pct` percentile."""
+    if dists.size == 0:
+        return 999.0
+    cutoff = float(np.percentile(dists, trim_pct))
+    kept = dists[dists <= cutoff]
+    return float(np.mean(kept)) if kept.size > 0 else float(np.mean(dists))
+
+
+def _edge_inlier_fraction(
+    H: np.ndarray,
+    cad_maps: dict[str, Any],
+    real_maps: dict[str, np.ndarray],
+    img_size_wh: tuple[int, int],
+    config: InspectConfig,
+) -> float:
+    """Fraction of CAD edges landing within `align_edge_inlier_tol_px` of a real edge."""
+    w, h = img_size_wh
+    cad_edges: np.ndarray = cad_maps["cad_edges"]
+    scoring_mask: np.ndarray = cad_maps["scoring_mask"]
+    ey, ex = np.where((cad_edges > 0) & (scoring_mask > 0))
+    if len(ex) == 0:
+        return 0.0
+    pts = np.stack([ex, ey], axis=1).astype(np.float32).reshape(-1, 1, 2)
+    t_pts = np.round(cv2.perspectiveTransform(pts, np.asarray(H, dtype=np.float64)).reshape(-1, 2)).astype(np.int32)
+    inb = (t_pts[:, 0] >= 0) & (t_pts[:, 0] < w) & (t_pts[:, 1] >= 0) & (t_pts[:, 1] < h)
+    if not np.any(inb):
+        return 0.0
+    dists = real_maps["dist_tf"][t_pts[inb, 1], t_pts[inb, 0]]
+    return float(np.sum(dists <= config.align_edge_inlier_tol_px)) / float(len(ex))
+
+
 def evaluate_candidate(
     name: str,
     H: np.ndarray,
@@ -131,7 +163,7 @@ def evaluate_candidate(
     ecc_cc: float | None = None,
     is_tier2: bool = False,
 ) -> CandidateScore:
-    """Evaluate chamfer_px, grad_ncc, and h_plausible for a candidate homography H."""
+    """Evaluate trimmed chamfer_px, grad_ncc, and h_plausible for a candidate homography H."""
     w, h = img_size_wh
     H_f64 = np.asarray(H, dtype=np.float64)
 
@@ -141,14 +173,15 @@ def evaluate_candidate(
     scoring_mask_work: np.ndarray = cad_maps["scoring_mask_work"]
     cad_sil: np.ndarray = cad_maps["silhouette"]
 
-    # Native-resolution chamfer on CAD edge pixels inside scoring band
+    # Native-resolution trimmed chamfer on CAD edge pixels inside scoring band
     ey, ex = np.where((cad_edges > 0) & (scoring_mask > 0))
     if len(ex) > 0:
         pts = np.stack([ex, ey], axis=1).astype(np.float32).reshape(-1, 1, 2)
         t_pts = np.round(cv2.perspectiveTransform(pts, H_f64).reshape(-1, 2)).astype(np.int32)
         inb = (t_pts[:, 0] >= 0) & (t_pts[:, 0] < w) & (t_pts[:, 1] >= 0) & (t_pts[:, 1] < h)
         if np.any(inb):
-            chamfer_px = float(np.mean(real_maps["dist_tf"][t_pts[inb, 1], t_pts[inb, 0]]))
+            dists = real_maps["dist_tf"][t_pts[inb, 1], t_pts[inb, 0]]
+            chamfer_px = _trimmed_chamfer(dists, config.chamfer_trim_percentile)
         else:
             chamfer_px = 999.0
     else:
@@ -398,6 +431,26 @@ def _load_manual_H(
     return None
 
 
+def _passes_absolute_gates(
+    cand: CandidateScore,
+    cad_maps: dict[str, Any],
+    real_maps: dict[str, np.ndarray],
+    img_size_wh: tuple[int, int],
+    config: InspectConfig,
+) -> bool:
+    """C5 absolute quality gates rejecting unrelated or far-off viewpoint scenes."""
+    if not cand.h_plausible:
+        return False
+    if cand.chamfer_px > config.align_abs_max_chamfer_px:
+        return False
+    if cand.grad_ncc < config.align_abs_min_grad_ncc:
+        return False
+    inlier_frac = _edge_inlier_fraction(
+        np.asarray(cand.H, dtype=np.float64), cad_maps, real_maps, img_size_wh, config
+    )
+    return inlier_frac >= config.align_abs_min_edge_inlier_frac
+
+
 def _passes_improvement_gate(
     cand: CandidateScore,
     baseline: CandidateScore,
@@ -479,14 +532,15 @@ def register_case(
     cand_t1 = evaluate_candidate("ecc_tight", H_t1, cad_maps, real_maps, img_size_wh, config, ecc_cc=cc_t1)
     candidates.append(cand_t1)
 
-    if _passes_improvement_gate(cand_t1, cand_id, config, require_ecc_cc=True):
+    if _passes_improvement_gate(cand_t1, cand_id, config, require_ecc_cc=True) and _passes_absolute_gates(
+        cand_t1, cad_maps, real_maps, img_size_wh, config
+    ):
         best_cand = cand_t1
         best_status = "OK"
 
     # Check if identity is valid baseline when T1 didn't pass
-    id_is_sane = (
-        cand_id.h_plausible
-        and cand_id.chamfer_px <= config.identity_max_chamfer_px
+    id_is_sane = _passes_absolute_gates(cand_id, cad_maps, real_maps, img_size_wh, config) and (
+        cand_id.chamfer_px <= config.identity_max_chamfer_px
         and cand_id.grad_ncc >= config.identity_min_grad_ncc
     )
 
@@ -532,7 +586,9 @@ def register_case(
                 is_tier2=True,
             )
         candidates.append(cand_t2)
-        if _passes_improvement_gate(cand_t2, cand_id, config, require_ecc_cc=True):
+        if _passes_improvement_gate(cand_t2, cand_id, config, require_ecc_cc=True) and _passes_absolute_gates(
+            cand_t2, cad_maps, real_maps, img_size_wh, config
+        ):
             best_cand = cand_t2
             best_status = "OK" if (cand_t2.ecc_cc or 0.0) >= config.ecc_cc_min else "DEGRADED"
 
@@ -548,7 +604,9 @@ def register_case(
                 "loftr+ecc", H_l2, cad_maps, real_maps, img_size_wh, config, ecc_cc=cc_l2, is_tier2=True
             )
             candidates.append(cand_l)
-            if _passes_improvement_gate(cand_l, cand_id, config, require_ecc_cc=False):
+            if _passes_improvement_gate(cand_l, cand_id, config, require_ecc_cc=False) and _passes_absolute_gates(
+                cand_l, cad_maps, real_maps, img_size_wh, config
+            ):
                 best_cand = cand_l
                 best_status = "DEGRADED"
 
@@ -561,7 +619,7 @@ def register_case(
                 "manual_rescue", H_man, cad_maps, real_maps, img_size_wh, config, is_tier2=True
             )
             candidates.append(cand_m)
-            if cand_m.h_plausible and (
+            if _passes_absolute_gates(cand_m, cad_maps, real_maps, img_size_wh, config) and (
                 cand_m.chamfer_px < cand_id.chamfer_px or cand_m.grad_ncc > cand_id.grad_ncc
             ):
                 best_cand = cand_m

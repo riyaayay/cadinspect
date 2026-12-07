@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from cad_inspect.config import InspectConfig
 from cad_inspect.loader import discover_all_cases, load_bgr_drop_alpha, load_case_bundle, write_part_audit_csv
@@ -132,9 +133,11 @@ def run_case(
                 init_h_path=init_h_path,
                 anchors_path=anchors_path,
             )
+            residuals = [p.refine_residual for p in report.parts if p.refine_residual is not None]
+            med_res = f"{float(np.median(residuals)):.2f}px" if residuals else "-"
             print(
                 f"[{bundle.case_id}/{rp.name}] align={report.alignment.selected} "
-                f"({report.alignment.status}, conf={report.alignment.confidence:.2f}) "
+                f"({report.alignment.status}, conf={report.alignment.confidence:.2f}, med_res={med_res}) "
                 f"summary={report.summary}",
                 flush=True,
             )
