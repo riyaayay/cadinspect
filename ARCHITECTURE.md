@@ -67,7 +67,7 @@ Scale in pixels-per-mm is physically valid **only on a single plane** (or across
     - **95th-percentile Hausdorff distance (`HD95`):** Robust symmetric contour distance rejecting isolated edge glitches while bounding worst-case profile deviation.
     - **Feature size (`width` / `diameter`):** Measured caliper width / fitted circle diameter vs nominal dimension from the tolerance table.
 - **Resolution floor (`~1.5 px`):**
-  - If the engineering tolerance converted to pixels (`tol_px = tol_mm * px_per_mm`) is below **~1.5 px**, sub-pixel edge uncertainty dominates the measurement; the engine must refuse a hard `PASS`/`FAIL` and report **`NOT_VERIFIABLE_AT_RESOLUTION`**.
+  - If the engineering tolerance converted to pixels (`tol_px = tol_mm * px_per_mm`) is below **~1.5 px**, sub-pixel edge uncertainty dominates the measurement; the engine must refuse a hard `PASS`/`FAIL` and report **`NOT_VERIFIABLE_AT_RESOLUTION`**. Note that **1.5 px is a minimum-tolerance gate, not an upper bound on edge localization uncertainty** (real edge error `u_edge` can exceed 1.5 px under blur, specular highlights, or low contrast and must be propagated explicitly into `U`).
 
 ---
 
@@ -83,7 +83,7 @@ When parts lie on different depth planes, protrude out-of-plane, or are imaged f
   - Render per-part **stencil ID** and **Z-depth** buffers from the CAD mesh at the refined camera pose `(R, t)`.
   - Compare real segmentation/depth against rendered buffers to output **`dX, dY, dZ` (mm)**, **`dR` (deg)**, **3D bounding-box deviation**, and **CAD-edge reprojection error (px)**.
 - **Depth uncertainty & upstream mask-pipeline recommendation:**
-  - Monocular/stereo depth is the weak axis: stereo triangulation depth error scales roughly with **`Z^2`** (`sigma_Z ~ (Z^2 / (f * B)) * sigma_disp`).
+  - Depth is the weak axis: **monocular depth error grows roughly linearly with distance over apparent object size** (`sigma_Z ~ (Z / apparent_size_px) * sigma_px`), whereas **stereo triangulation depth error grows with `Z^2`** (`sigma_Z ~ (Z^2 / (f * B)) * sigma_disp`).
   - **Upstream integration note:** Request the **camera intrinsics/extrinsics model and depth buffer** from the synthetic stencil-mask generator; pairing the stencil ID mask with its native depth buffer yields a direct 3D point `(X, Y, Z)` per mask pixel, eliminating 2D-to-3D scale ambiguity.
 
 ---
@@ -93,8 +93,8 @@ When parts lie on different depth planes, protrude out-of-plane, or are imaged f
 Every reported measurement `d` carries an explicit combined expanded uncertainty **`U`** (`U = k * sqrt(u_calib^2 + u_reg^2 + u_edge^2 + u_depth^2)`), combining:
 - `u_calib`: scale / fiducial / camera-intrinsics uncertainty
 - `u_reg`: residual registration / `AlignmentResult` uncertainty
-- `u_edge`: sub-pixel contour localization uncertainty (bounded by the 1.5 px floor)
-- `u_depth`: out-of-plane parallax or `Z^2` depth uncertainty (in 3D branch)
+- `u_edge`: sub-pixel contour localization uncertainty (empirically characterized; the 1.5 px floor is only a minimum-tolerance gate, not a bound on `u_edge`)
+- `u_depth`: out-of-plane parallax, monocular `Z / size`, or stereo `Z^2` depth uncertainty (in 3D branch)
 
 Decision rule against engineering tolerance `tol`:
 - **`PASS`:** `|d| + U <= tol` (measurement plus uncertainty margin lies strictly within tolerance)
