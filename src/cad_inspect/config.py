@@ -37,11 +37,15 @@ class InspectConfig(BaseModel):
 
     ecc_scales: list[float] = Field(default_factory=lambda: [0.25, 0.5, 1.0])
     ecc_affine_max_scale: float = 0.5
-    ecc_max_iters: int = 200
-    ecc_eps: float = 1e-6
+    reg_max_long_side: int = 1024
+    ecc_max_iters: int = 150
+    ecc_eps: float = 1e-5
     ecc_cc_min: float = 0.25
     delta_chamfer_min: float = 0.5
     grad_ncc_min_delta: float = 0.0
+    identity_max_chamfer_px: float = 15.0
+    identity_min_grad_ncc: float = 0.08
+    tier2_mode: Literal["auto", "silhouette", "multistart"] = "auto"
 
     large_shift_px: float = 50.0
     large_rot_deg: float = 5.0
