@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
+
 from cad_inspect.config import InspectConfig
 from cad_inspect.loader import discover_all_cases, load_bgr_drop_alpha, load_case_bundle, write_part_audit_csv
 from cad_inspect.refine import refine_parts
@@ -75,7 +77,7 @@ def _run_single_image(
         refined_states=refined_states,
         out_dir=img_out_dir,
     )
-    vis_artifacts["alignment_debug"] = str(debug_path)
+    vis_artifacts["alignment_debug"] = "debug/alignment.png"
     report = write_inspection_outputs(
         bundle=bundle,
         real_image_path=real_path,
@@ -102,6 +104,9 @@ def run_case(
     case_id: str | None = None,
 ) -> int:
     """Run inspection on a single CAD case."""
+    cv2.setRNGSeed(config.seed)
+    cv2.setNumThreads(1)
+    cv2.setUseOptimized(False)
     bundle, cad_bgr, id_map, _ = load_case_bundle(
         data_dir=data_dir,
         config=config,

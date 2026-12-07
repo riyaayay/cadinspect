@@ -98,9 +98,14 @@ class InspectConfig(BaseModel):
     sibling_weak_group_size: int = 3
     sibling_hog_size: int = 32
     sibling_hog_bins: int = 8
+    sibling_hog_weight: float = 0.70
+    sibling_gray_weight: float = 0.30
+    sibling_gray_size: int = 16
     sibling_mad_floor: float = 0.05
     sibling_z_thresh: float = 3.5
 
+    edge_zero_floor: float = 0.01
+    struct_zero_floor: float = 0.15
     null_pct_present: float = 75.0
     null_pct_marginal_low: float = 35.0
     null_pct_absent_high: float = 20.0

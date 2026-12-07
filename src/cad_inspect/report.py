@@ -245,9 +245,9 @@ def render_overlays_and_side_by_side(
     _save_png_deterministic(sbs, sbs_path)
 
     return {
-        "cad_overlay": str(cad_path),
-        "real_overlay": str(real_path),
-        "side_by_side": str(sbs_path),
+        "cad_overlay": cad_path.name,
+        "real_overlay": real_path.name,
+        "side_by_side": sbs_path.name,
     }
 
 
@@ -272,9 +272,9 @@ def write_inspection_outputs(
 
     all_artifacts = {
         **artifacts,
-        "report_json": str(report_path),
-        "summary_csv": str(summary_path),
-        "run_meta_json": str(meta_path),
+        "report_json": report_path.name,
+        "summary_csv": summary_path.name,
+        "run_meta_json": meta_path.name,
     }
 
     report = InspectionReport(

@@ -27,7 +27,7 @@ def _zncc(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
-    """Torch-free L2-normalized spatial oriented-gradient histogram on 32x32 canonical resize."""
+    """Torch-free L2-normalized spatial HOG + Z-normalized grayscale descriptor on canonical resize."""
     sz = config.sibling_hog_size
     bins = config.sibling_hog_bins
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY) if patch_bgr.ndim == 3 else patch_bgr
@@ -38,7 +38,6 @@ def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
     ang = (np.degrees(np.arctan2(gy, gx)) % 180.0)  # sign-invariant orientation [0, 180)
     bin_idx = np.clip((ang / (180.0 / bins)).astype(np.int32), 0, bins - 1)
 
-    # 4x4 spatial cells of size (sz//4)
     grid = 4
     cell_h = max(1, sz // grid)
     cell_w = max(1, sz // grid)
@@ -53,9 +52,20 @@ def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
                 minlength=bins,
             )
             feats.append(hist)
-    vec = np.concatenate(feats).astype(np.float64)
-    norm = float(np.linalg.norm(vec))
-    return vec / norm if norm > 1e-9 else vec
+    hog_vec = np.concatenate(feats).astype(np.float64)
+    hog_norm = float(np.linalg.norm(hog_vec))
+    if hog_norm > 1e-9:
+        hog_vec /= hog_norm
+
+    gsz = config.sibling_gray_size
+    g_small = cv2.resize(gray, (gsz, gsz), interpolation=cv2.INTER_AREA).astype(np.float64)
+    g_std = max(float(np.std(g_small)), 1.0)
+    g_vec = ((g_small - float(np.mean(g_small))) / g_std).ravel()
+    g_norm = float(np.linalg.norm(g_vec))
+    if g_norm > 1e-9:
+        g_vec /= g_norm
+
+    return np.concatenate([hog_vec * config.sibling_hog_weight, g_vec * config.sibling_gray_weight])
 
 
 _DINO_CACHE: dict[str, Any] = {}
@@ -371,6 +381,11 @@ def verify_parts(
             null_pct = float(100.0 * np.mean(arr_d < s_k))
         else:
             null_pct = 50.0
+
+        # Zero-edge guard: if practically zero boundary edges match and no strong structure,
+        # bare-surface gradient noise must not lift a featureless patch into UNCERTAIN.
+        if s_edge < config.edge_zero_floor and s_struct < config.struct_zero_floor:
+            null_pct = 0.0
 
         raw_info[part.part_id] = {
             "s_edge": s_edge,
