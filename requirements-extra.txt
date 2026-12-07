@@ -1,0 +1,5 @@
+# Optional deep-learning extras (loaded ONLY when --use-loftr or --use-dino is passed)
+torch>=2.1.0
+torchvision>=0.16.0
+kornia>=0.7.0
+timm>=0.9.0
