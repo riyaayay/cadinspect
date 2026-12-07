@@ -85,26 +85,83 @@ def test_verify_present_absent_and_tiny_flag() -> None:
     by_id = {r.part_id: r for r in results}
 
     assert by_id[2].verdict == "PRESENT"
+    assert by_id[2].null_z is not None and by_id[2].null_z > cfg.null_z_present
     assert by_id[4].verdict == "PRESENT"
     assert by_id[5].verdict == "PRESENT"
     assert by_id[3].verdict == "ABSENT"
     assert "TINY" in by_id[6].flags
 
 
-def test_sibling_mad_swap_and_whole_group_missing() -> None:
+def test_sibling_mad_for_5_and_split_for_4_and_whole_group_missing() -> None:
     cfg = InspectConfig(r_merge_ref_width=320, r_merge_px=6, anchor_min_visible=150, anchor_min_tiny=30)
 
-    # 3 identical + 1 swapped outlier -> outlier flagged POSSIBLE_SWAP / high |z|
-    cad, id_map, parts, real_swap = _make_multi_bolt_scene(swap_part_id=4)
-    align, cad_maps, real_maps = register_case(cad, id_map, parts, real_swap, cfg)
-    warped, states = refine_parts(id_map, parts, align, real_maps, cfg)
-    res_swap = verify_parts(cad, real_swap, parts, align, warped, states, cad_maps, real_maps, cfg)
-    by_id_swap = {r.part_id: r for r in res_swap}
-    assert by_id_swap[4].sibling_z is not None
-    assert abs(by_id_swap[4].sibling_z) > cfg.sibling_z_thresh
-    assert by_id_swap[4].verdict in ("UNCERTAIN", "ABSENT")
+    # 1. Group of 5 (>= 5): 4 identical + 1 swapped outlier -> MAD outlier flagged POSSIBLE_SWAP
+    h, w = 320, 320
+    cad5 = np.zeros((h, w, 3), dtype=np.uint8)
+    id5 = np.zeros((h, w), dtype=np.uint16)
+    cv2.rectangle(cad5, (20, 20), (300, 300), (130, 100, 40), -1)
+    id5[20:300, 20:300] = 1
+    centers5 = [(70, 70), (250, 70), (70, 250), (250, 250), (160, 160)]
+    for idx, (cx, cy) in enumerate(centers5, start=2):
+        cv2.circle(cad5, (cx, cy), 16, (40, 40, 40), -1)
+        cv2.line(cad5, (cx - 10, cy), (cx + 10, cy), (80, 80, 80), 3)
+        cv2.circle(id5, (cx, cy), 16, idx, -1)
+    parts5 = analyze_part_masks(
+        id5,
+        [PartSpec(part_id=1, name="box"), *[PartSpec(part_id=i, name=f"bolt_{i}") for i in range(2, 7)]],
+        cfg,
+    )
+    real5 = np.full((h, w, 3), 180, dtype=np.uint8)
+    cv2.rectangle(real5, (20, 20), (300, 300), (115, 115, 115), -1)
+    cv2.rectangle(real5, (20, 20), (300, 300), (60, 60, 60), 2)
+    for idx, (cx, cy) in enumerate(centers5, start=2):
+        if idx == 4:
+            # Distinct dark hollow square / rotated cross swap
+            cv2.rectangle(real5, (cx - 14, cy - 14), (cx + 14, cy + 14), (60, 60, 60), -1)
+            cv2.rectangle(real5, (cx - 8, cy - 8), (cx + 8, cy + 8), (200, 200, 200), 2)
+        else:
+            cv2.circle(real5, (cx, cy), 16, (215, 215, 215), -1)
+            cv2.circle(real5, (cx, cy), 16, (40, 40, 40), 2)
+            cv2.line(real5, (cx - 10, cy), (cx + 10, cy), (50, 50, 50), 3)
 
-    # Whole group missing -> Test A catches all 4 as ABSENT even though siblings look identical!
+    from cad_inspect.preprocess import compute_cad_maps, compute_real_maps
+    from cad_inspect.schemas import AlignmentResult, CandidateScore, ExclusionZone
+
+    eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    align5 = AlignmentResult(
+        candidates=[CandidateScore(name="identity", chamfer_px=1.0, grad_ncc=0.9, h_plausible=True, selected=True, H=eye)],
+        selected="identity",
+        H=eye,
+        status="OK",
+        confidence=0.95,
+        tiers_tried=["identity"],
+        exclusion_zone=ExclusionZone(bottom_frac=0.0, y_min=320, y_max=320),
+        band_frac=0.03,
+    )
+    cm5 = compute_cad_maps(cad5, id5, parts5, cfg)
+    rm5 = compute_real_maps(real5, cfg)
+    w5, st5 = refine_parts(id5, parts5, align5, rm5, cfg)
+    res5 = verify_parts(cad5, real5, parts5, align5, w5, st5, cm5, rm5, cfg)
+    by5 = {r.part_id: r for r in res5}
+    assert by5[4].sibling_z is not None and abs(by5[4].sibling_z) > cfg.sibling_z_thresh
+    assert by5[4].verdict in ("UNCERTAIN", "ABSENT")
+
+    # 2. Group of 4 with 2-vs-2 split (2 intact bolts vs 2 faint inner-rim empty holes) -> SIBLING_SPLIT
+    cad4, id4, parts4, real4 = _make_multi_bolt_scene()
+    # Replace bolts 4 & 5 with smaller faint circles (empty holes)
+    for cx, cy in [(90, 230), (230, 230)]:
+        cv2.circle(real4, (cx, cy), 22, (115, 115, 115), -1)
+        cv2.circle(real4, (cx, cy), 8, (80, 80, 80), 1)
+    align4, cm4, rm4 = register_case(cad4, id4, parts4, real4, cfg)
+    w4, st4 = refine_parts(id4, parts4, align4, rm4, cfg)
+    res4 = verify_parts(cad4, real4, parts4, align4, w4, st4, cm4, rm4, cfg)
+    by4 = {r.part_id: r for r in res4}
+    assert by4[2].verdict == "PRESENT"
+    assert by4[3].verdict == "PRESENT"
+    assert "SIBLING_SPLIT" in by4[4].flags and by4[4].verdict != "PRESENT"
+    assert "SIBLING_SPLIT" in by4[5].flags and by4[5].verdict != "PRESENT"
+
+    # 3. Whole group missing -> Test A catches all 4 as ABSENT
     cad2, id_map2, parts2, real_all_gone = _make_multi_bolt_scene(remove_all_group=True)
     align2, cad_maps2, real_maps2 = register_case(cad2, id_map2, parts2, real_all_gone, cfg)
     warped2, states2 = refine_parts(id_map2, parts2, align2, real_maps2, cfg)
@@ -112,6 +169,29 @@ def test_sibling_mad_swap_and_whole_group_missing() -> None:
     by_id_gone = {r.part_id: r for r in res_gone}
     for pid in (2, 3, 4, 5):
         assert by_id_gone[pid].verdict == "ABSENT"
+
+
+def test_tiny_absent_strict_area_coherence_bar() -> None:
+    cfg = InspectConfig(r_merge_ref_width=320, r_merge_px=6, anchor_min_visible=150, anchor_min_tiny=30)
+    h, w = 240, 240
+    cad = np.zeros((h, w, 3), dtype=np.uint8)
+    id_map = np.zeros((h, w), dtype=np.uint16)
+    cv2.rectangle(cad, (20, 20), (220, 220), (130, 100, 40), -1)
+    id_map[20:220, 20:220] = 1
+    # 36 px TINY part (< tiny_absent_min_anchor_area=60)
+    id_map[100:106, 100:106] = 6
+    parts = analyze_part_masks(id_map, [PartSpec(part_id=1, name="box"), PartSpec(part_id=6, name="tiny_36")], cfg)
+    assert parts[1].visibility_class == "TINY"
+
+    real = np.full((h, w, 3), 180, dtype=np.uint8)
+    cv2.rectangle(real, (20, 20), (220, 220), (115, 115, 115), -1)
+    cv2.rectangle(real, (20, 20), (220, 220), (60, 60, 60), 2)
+    align, cm, rm = register_case(cad, id_map, parts, real, cfg)
+    warped, st = refine_parts(id_map, parts, align, rm, cfg)
+    res = verify_parts(cad, real, parts, align, warped, st, cm, rm, cfg)
+    by_id = {r.part_id: r for r in res}
+    assert by_id[6].verdict == "UNCERTAIN"
+    assert "TINY" in by_id[6].flags
 
 
 def test_sibling_group_under_3_skips_test_b_and_size_3_weak_group() -> None:

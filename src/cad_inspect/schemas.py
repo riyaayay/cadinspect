@@ -127,10 +127,12 @@ class PartInspectionResult(BaseModel):
     confidence: float
     sub_scores: dict[str, float] = Field(default_factory=dict)
     null_percentile: float | None = None
+    null_z: float | None = None
     sibling_group: str | None = None
     sibling_z: float | None = None
     anchor_used: bool = False
     refine_offset_px: tuple[float, float] = (0.0, 0.0)
+    refine_residual: float | None = None
     area_cad_px: int = 0
     area_real_px: int = 0
     bbox_real: tuple[int, int, int, int] | None = None

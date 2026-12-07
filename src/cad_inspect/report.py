@@ -298,9 +298,11 @@ def write_inspection_outputs(
         "S_struct",
         "S_emb",
         "null_percentile",
+        "null_z",
         "sibling_group",
         "sibling_z",
         "refine_offset_px",
+        "refine_residual",
         "flags",
         "reason",
     ]
@@ -319,9 +321,11 @@ def write_inspection_outputs(
                     "S_struct": f"{r.sub_scores['S_struct']:.4f}" if "S_struct" in r.sub_scores else "",
                     "S_emb": f"{r.sub_scores['S_emb']:.4f}" if "S_emb" in r.sub_scores else "",
                     "null_percentile": f"{r.null_percentile:.2f}" if r.null_percentile is not None else "",
+                    "null_z": f"{r.null_z:.3f}" if r.null_z is not None else "",
                     "sibling_group": r.sibling_group or "",
                     "sibling_z": f"{r.sibling_z:.3f}" if r.sibling_z is not None else "",
                     "refine_offset_px": f"({r.refine_offset_px[0]:.1f}, {r.refine_offset_px[1]:.1f})",
+                    "refine_residual": f"{r.refine_residual:.4f}" if r.refine_residual is not None else "",
                     "flags": ";".join(r.flags),
                     "reason": r.reason,
                 }

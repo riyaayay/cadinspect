@@ -32,7 +32,7 @@ def test_config_defaults_present() -> None:
     assert cfg.anchor_min_tiny == 30
     assert cfg.exclude_bottom_frac == 0.18
     assert cfg.band_frac == 0.03
-    assert cfg.null_decoy_count == 32
+    assert cfg.null_decoy_count >= 200
     assert cfg.sibling_z_thresh == 3.5
     assert cfg.use_loftr is False
     assert cfg.use_dino is False

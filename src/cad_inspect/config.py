@@ -73,14 +73,15 @@ class InspectConfig(BaseModel):
     refine_r_min_px: int = 8
     refine_r_max_px: int = 40
     refine_d_factor: float = 0.5
-    refine_step_px: int = 2
+    refine_step_px: int = 4
     refine_fine_step_px: int = 1
+    refine_max_pts: int = 240
     refine_edge_weight: float = 0.75
     refine_grad_weight: float = 0.25
     refine_offset_penalty: float = 1e-4
     erode_px: int = 2
 
-    # S4: Presence Engine
+    # S4: Presence Engine (C1-C4)
     weight_edge: float = 0.45
     weight_struct: float = 0.25
     weight_emb: float = 0.30
@@ -90,12 +91,20 @@ class InspectConfig(BaseModel):
     dino_crop_scale: float = 3.0
     dino_input_size: int = 224
 
-    null_decoy_count: int = 32
+    null_decoy_count: int = 200
+    null_decoy_hard_frac: float = 0.25
     null_decoy_dilate_px: int = 10
     null_decoy_max_attempts: int = 2000
+    null_std_floor: float = 0.01
 
-    sibling_min_group_size: int = 4
+    sibling_mad_min_group_size: int = 5
     sibling_weak_group_size: int = 3
+    sibling_split_min_group_size: int = 3
+    sibling_split_max_group_size: int = 4
+    sibling_split_min_ref_edge: float = 0.10
+    sibling_split_rel_gap: float = 0.35
+    sibling_split_abs_gap: float = 0.08
+    sibling_rel_edge_floor: float = 0.35
     sibling_hog_size: int = 32
     sibling_hog_bins: int = 8
     sibling_hog_weight: float = 0.70
@@ -106,11 +115,22 @@ class InspectConfig(BaseModel):
 
     edge_zero_floor: float = 0.01
     struct_zero_floor: float = 0.15
+    min_edge_abs: float = 0.05
+    null_z_present: float = 1.2
+    null_z_absent: float = 0.25
+    null_z_margin_scale: float = 2.5
     null_pct_present: float = 75.0
     null_pct_marginal_low: float = 35.0
     null_pct_absent_high: float = 20.0
+    tiny_z_present: float = 2.0
+    tiny_z_absent: float = 0.0
+    tiny_absent_min_anchor_area: int = 60
+    tiny_absent_min_coherence: float = 0.85
     tiny_pct_present: float = 90.0
     tiny_pct_absent: float = 5.0
+    conf_weight_null: float = 0.40
+    conf_weight_sibling: float = 0.30
+    conf_weight_align: float = 0.30
 
     # Optional flags (never imported unless True)
     use_loftr: bool = False
