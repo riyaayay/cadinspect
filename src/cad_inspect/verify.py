@@ -1,4 +1,4 @@
-"""Presence engine: hard-negative decoys (C1), sibling split/MAD (C2), verdict & confidence (C3-C4)."""
+"""Presence engine: hard-negative decoys, content-match, area-stratified z, sibling split/MAD, and optional DINOv2."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from cad_inspect.config import InspectConfig
+from cad_inspect.preprocess import effective_edge_sigma, effective_edge_tol
 from cad_inspect.refine import RefinedPartState, search_best_offsets_batch
 from cad_inspect.schemas import AlignmentResult, PartInspectionResult, PartSpec, Verdict
 
@@ -26,15 +27,18 @@ def _zncc(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(am, bm) / denom)
 
 
-def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
-    """Torch-free L2-normalized spatial HOG + Z-normalized grayscale descriptor on canonical resize."""
-    sz = config.sibling_hog_size
-    bins = config.sibling_hog_bins
+def _pure_hog_vec(patch_bgr: np.ndarray, sz: int, bins: int, mask_u8: np.ndarray | None = None) -> np.ndarray:
+    """L2-normalized 4x4 spatial gradient-orientation histogram (lighting/polarity robust)."""
+    if patch_bgr.size == 0:
+        return np.zeros(16 * bins, dtype=np.float64)
     gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY) if patch_bgr.ndim == 3 else patch_bgr
     resized = cv2.resize(gray, (sz, sz), interpolation=cv2.INTER_AREA).astype(np.float32)
     gx = cv2.Sobel(resized, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(resized, cv2.CV_32F, 0, 1, ksize=3)
     mag = np.hypot(gx, gy)
+    if mask_u8 is not None and mask_u8.size > 0:
+        m_res = cv2.resize(mask_u8, (sz, sz), interpolation=cv2.INTER_NEAREST) > 0
+        mag = np.where(m_res, mag, 0.0)
     ang = (np.degrees(np.arctan2(gy, gx)) % 180.0)
     bin_idx = np.clip((ang / (180.0 / bins)).astype(np.int32), 0, bins - 1)
 
@@ -52,11 +56,16 @@ def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
                 minlength=bins,
             )
             feats.append(hist)
-    hog_vec = np.concatenate(feats).astype(np.float64)
-    hog_norm = float(np.linalg.norm(hog_vec))
-    if hog_norm > 1e-9:
-        hog_vec /= hog_norm
+    vec = np.concatenate(feats).astype(np.float64)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-9 else vec
 
+
+def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
+    """Torch-free L2-normalized spatial HOG + Z-normalized grayscale descriptor on canonical resize."""
+    hog_vec = _pure_hog_vec(patch_bgr, config.sibling_hog_size, config.sibling_hog_bins)
+
+    gray = cv2.cvtColor(patch_bgr, cv2.COLOR_BGR2GRAY) if patch_bgr.ndim == 3 else patch_bgr
     gsz = config.sibling_gray_size
     g_small = cv2.resize(gray, (gsz, gsz), interpolation=cv2.INTER_AREA).astype(np.float64)
     g_std = max(float(np.std(g_small)), 1.0)
@@ -73,14 +82,12 @@ def _hog_descriptor(patch_bgr: np.ndarray, config: InspectConfig) -> np.ndarray:
 _DINO_CACHE: dict[str, Any] = {}
 
 
-def _dino_similarity(
-    cad_bgr: np.ndarray,
-    real_bgr: np.ndarray,
-    cad_bbox: tuple[int, int, int, int],
-    real_bbox: tuple[int, int, int, int],
+def _dino_embedding(
+    img: np.ndarray,
+    bbox: tuple[int, int, int, int],
     config: InspectConfig,
-) -> float:
-    """Optional DINOv2 cosine similarity on 3x expanded anchor crops resized to 224."""
+) -> np.ndarray:
+    """Extract L2-normalized DINOv2 CLS embedding on expanded anchor crop (lazy torch import)."""
     try:
         import torch  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -90,70 +97,99 @@ def _dino_similarity(
 
     if "model" not in _DINO_CACHE:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14").to(device).eval()
+        try:
+            import timm  # type: ignore[import-not-found]
+
+            model = timm.create_model(
+                "vit_small_patch14_dinov2.lvd142m",
+                pretrained=True,
+                num_classes=0,
+                img_size=config.dino_input_size,
+            )
+        except ImportError:
+            model = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14")
+        model = model.to(device).eval()
         _DINO_CACHE["model"] = model
         _DINO_CACHE["device"] = device
 
     model = _DINO_CACHE["model"]
     device = _DINO_CACHE["device"]
 
-    def _prep_crop(img: np.ndarray, bbox: tuple[int, int, int, int]) -> Any:
-        ih, iw = img.shape[:2]
-        bx, by, bw, bh = bbox
-        cx, cy = bx + bw / 2.0, by + bh / 2.0
-        side = max(bw, bh) * config.dino_crop_scale
-        x0 = max(0, int(round(cx - side / 2.0)))
-        y0 = max(0, int(round(cy - side / 2.0)))
-        x1 = min(iw, int(round(cx + side / 2.0)))
-        y1 = min(ih, int(round(cy + side / 2.0)))
-        crop = img[y0:y1, x0:x1]
-        if crop.size == 0:
-            crop = img
-        rgb = cv2.cvtColor(cv2.resize(crop, (config.dino_input_size, config.dino_input_size)), cv2.COLOR_BGR2RGB)
-        arr = rgb.astype(np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        normed = np.transpose((arr - mean) / std, (2, 0, 1))
-        return torch.from_numpy(normed)[None].to(device)
-
+    ih, iw = img.shape[:2]
+    bx, by, bw, bh = bbox
+    cx, cy = bx + bw / 2.0, by + bh / 2.0
+    side = max(bw, bh) * config.dino_crop_scale
+    x0 = max(0, int(round(cx - side / 2.0)))
+    y0 = max(0, int(round(cy - side / 2.0)))
+    x1 = min(iw, int(round(cx + side / 2.0)))
+    y1 = min(ih, int(round(cy + side / 2.0)))
+    crop = img[y0:y1, x0:x1]
+    if crop.size == 0:
+        crop = img
+    rgb = cv2.cvtColor(cv2.resize(crop, (config.dino_input_size, config.dino_input_size)), cv2.COLOR_BGR2RGB)
+    arr = rgb.astype(np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    normed = np.transpose((arr - mean) / std, (2, 0, 1))
+    tensor = torch.from_numpy(normed)[None].to(device)
     with torch.no_grad():
-        e0 = model(_prep_crop(cad_bgr, cad_bbox))
-        e1 = model(_prep_crop(real_bgr, real_bbox))
-        e0 = e0 / torch.norm(e0, dim=-1, keepdim=True).clamp(min=1e-8)
-        e1 = e1 / torch.norm(e1, dim=-1, keepdim=True).clamp(min=1e-8)
-        cos = float((e0 * e1).sum().item())
-    return max(0.0, min(1.0, 0.5 * (cos + 1.0)))
+        emb = model(tensor)
+        emb = emb / torch.norm(emb, dim=-1, keepdim=True).clamp(min=1e-8)
+        return emb[0].cpu().numpy().astype(np.float64)
 
 
 def _combine_subscores(
     s_edge: float,
     s_struct: float,
+    s_content: float,
     s_emb: float | None,
     visibility_class: str,
     config: InspectConfig,
 ) -> float:
     """Combine sub-scores using config weights (renormalized without S_emb or for TINY parts)."""
     s_st_pos = max(0.0, min(1.0, s_struct))
+    s_ct_pos = max(0.0, min(1.0, s_content))
     if s_emb is None or visibility_class == "TINY":
-        denom = config.weight_edge + config.weight_struct
-        return (config.weight_edge * s_edge + config.weight_struct * s_st_pos) / max(denom, 1e-9)
-    denom = config.weight_edge + config.weight_struct + config.weight_emb
+        denom = config.weight_edge + config.weight_struct + config.weight_content
+        return (
+            config.weight_edge * s_edge
+            + config.weight_struct * s_st_pos
+            + config.weight_content * s_ct_pos
+        ) / max(denom, 1e-9)
+    denom = config.weight_edge + config.weight_struct + config.weight_content + config.weight_emb
     return (
         config.weight_edge * s_edge
         + config.weight_struct * s_st_pos
+        + config.weight_content * s_ct_pos
         + config.weight_emb * s_emb
     ) / max(denom, 1e-9)
+
+
+def _area_bucket_thresholds(
+    anchor_area: int,
+    img_w: int,
+    img_h: int,
+    config: InspectConfig,
+) -> tuple[str, float, float]:
+    """Stratify null_z_present and min_edge_abs by normalized anchor-area bucket."""
+    area_frac = float(anchor_area) / max(1.0, float(img_w * img_h))
+    if area_frac < config.bucket_small_max_frac:
+        return "small", config.null_z_present_small, config.min_edge_abs_small
+    if area_frac < config.bucket_medium_max_frac:
+        return "medium", config.null_z_present_medium, config.min_edge_abs_medium
+    return "large", config.null_z_present_large, config.min_edge_abs_large
 
 
 def _extract_part_geometry(
     warped_id_map: np.ndarray,
     part: PartSpec,
     state: RefinedPartState,
+    cad_bgr: np.ndarray,
     cad_grad: np.ndarray,
     H: np.ndarray,
     config: InspectConfig,
 ) -> dict[str, Any] | None:
-    """Extract boundary points, normals, eroded interior mask, and CAD grad patch for one part."""
+    """Extract boundary points, normals, interior mask, CAD grad patch, and CAD content HOG."""
     if not state.anchor_used or state.warped_anchor_bbox is None or state.refined_anchor_bbox is None:
         return None
     bx, by, bw, bh = state.warped_anchor_bbox
@@ -185,7 +221,6 @@ def _extract_part_geometry(
     b_dx = (px_p - pad - cx_mid).astype(np.int32)
     b_dy = (py_p - pad - cy_mid).astype(np.int32)
 
-    # Full-resolution boundary for part scoring, plus subsampled copy matching refine budget
     b_dx_ref, b_dy_ref, c_ux_ref, c_uy_ref = b_dx, b_dy, c_ux, c_uy
     if len(b_dx_ref) > config.refine_max_pts:
         idx_r = np.linspace(0, len(b_dx_ref) - 1, config.refine_max_pts, dtype=np.int32)
@@ -222,6 +257,14 @@ def _extract_part_geometry(
     pts_cad[:, 1] = np.clip(pts_cad[:, 1], 0, ch - 1)
     cad_grad_vals = cad_grad[pts_cad[:, 1], pts_cad[:, 0]].astype(np.float32)
 
+    # CAD content-match orientation vector (from CAD anchor bbox)
+    if part.anchor_bbox is not None:
+        ax0, ay0, aw0, ah0 = part.anchor_bbox
+        cad_crop = cad_bgr[ay0 : ay0 + ah0, ax0 : ax0 + aw0]
+    else:
+        cad_crop = cad_bgr[by : by + bh, bx : bx + bw]
+    cad_hog = _pure_hog_vec(cad_crop, config.content_hog_size, config.content_hog_bins)
+
     return {
         "bw": bw,
         "bh": bh,
@@ -238,6 +281,8 @@ def _extract_part_geometry(
         "i_dx": (ix - cx_mid).astype(np.int32),
         "i_dy": (iy - cy_mid).astype(np.int32),
         "cad_grad_vals": cad_grad_vals,
+        "cad_hog": cad_hog,
+        "raw_mask": raw_mask,
     }
 
 
@@ -245,28 +290,32 @@ def _score_at_center(
     geom: dict[str, Any],
     cx: float,
     cy: float,
+    real_bgr: np.ndarray,
     real_maps: dict[str, np.ndarray],
     real_ux: np.ndarray,
     real_uy: np.ndarray,
     config: InspectConfig,
-) -> tuple[float, float]:
-    """Compute (S_edge, S_struct) when placing `geom` centered at (cx, cy)."""
+) -> tuple[float, float, float]:
+    """Compute (S_edge, S_struct, S_content) when placing `geom` centered at (cx, cy)."""
     dist_tf = real_maps["dist_tf"]
     real_grad = real_maps["grad_mag"]
     h_img, w_img = dist_tf.shape[:2]
+
+    edge_tol = effective_edge_tol(w_img, h_img, config)
+    edge_sigma = max(1e-3, effective_edge_sigma(w_img, h_img, config))
 
     icx, icy = int(round(cx)), int(round(cy))
     bx = geom["b_dx"] + icx
     by = geom["b_dy"] + icy
     inb = (bx >= 0) & (bx < w_img) & (by >= 0) & (by < h_img)
     if int(np.count_nonzero(inb)) < max(4, len(bx) // 4):
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     bx_v, by_v = bx[inb], by[inb]
     d = dist_tf[by_v, bx_v]
     cos_a = np.abs(geom["c_ux"][inb] * real_ux[by_v, bx_v] + geom["c_uy"][inb] * real_uy[by_v, bx_v])
     edge_match = np.where(
-        (d <= config.edge_tol_px) & (cos_a >= config.edge_orient_cos_min),
-        np.exp(-d / max(1e-3, config.edge_sigma_px)),
+        (d <= edge_tol) & (cos_a >= config.edge_orient_cos_min),
+        np.exp(-d / edge_sigma),
         0.0,
     )
     s_edge = float(np.mean(edge_match))
@@ -278,7 +327,21 @@ def _score_at_center(
         s_struct = 0.0
     else:
         s_struct = _zncc(geom["cad_grad_vals"][iinb], real_grad[iy[iinb], ix[iinb]])
-    return s_edge, s_struct
+
+    hw = geom["bw"] // 2
+    hh = geom["bh"] // 2
+    rx0 = max(0, icx - hw)
+    ry0 = max(0, icy - hh)
+    rx1 = min(w_img, rx0 + geom["bw"])
+    ry1 = min(h_img, ry0 + geom["bh"])
+    if rx1 > rx0 and ry1 > ry0:
+        r_crop = real_bgr[ry0:ry1, rx0:rx1]
+        r_hog = _pure_hog_vec(r_crop, config.content_hog_size, config.content_hog_bins)
+        s_content = float(np.dot(geom["cad_hog"], r_hog))
+    else:
+        s_content = 0.0
+
+    return s_edge, s_struct, s_content
 
 
 def _build_decoy_pools(
@@ -307,12 +370,11 @@ def _build_decoy_pools(
         bare_valid = (parent_mask > 0) & (other_mask == 0)
         bys, bxs = np.where(bare_valid)
 
-    # Hard-negative pool: real structural edges inside the object (seams/slots/edges), excluding positive fasteners & bedspread
     r_hard = min(config.refine_r_max_px, max(r_dil, int(round(0.011 * max(w_img, h_img)))))
     kern_hard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_hard + 1, 2 * r_hard + 1))
     hard_excl = cv2.dilate(other_mask, kern_hard)
     real_edges = real_maps["edges"] > 0
-    obj_mask = (warped_id_map > 0)
+    obj_mask = warped_id_map > 0
     hard_valid = obj_mask & real_edges & (hard_excl == 0)
     hys, hxs = np.where(hard_valid)
     if len(hxs) < config.null_decoy_count:
@@ -322,7 +384,6 @@ def _build_decoy_pools(
     if len(hxs) < config.null_decoy_count:
         hys, hxs = np.where(obj_mask)
 
-    # Subsample huge pools deterministically for O(1) per-part filtering
     max_pool = 20000
     if len(bxs) > max_pool:
         idx = np.linspace(0, len(bxs) - 1, max_pool, dtype=np.int32)
@@ -394,7 +455,7 @@ def verify_parts(
     real_maps: dict[str, np.ndarray],
     config: InspectConfig,
 ) -> list[PartInspectionResult]:
-    """Run S4 Presence Engine (C1-C4)."""
+    """Run S4 Presence Engine (C1-C4 + M9 stratification, S_content, and optional DINOv2)."""
     rng = np.random.default_rng(config.seed)
     H = np.asarray(alignment.H, dtype=np.float64)
     h_img, w_img = real_bgr.shape[:2]
@@ -409,17 +470,20 @@ def verify_parts(
     parent_id = parent_part.part_id if parent_part is not None else None
     pools = _build_decoy_pools(warped_id_map, parent_id, real_maps, config)
 
-    # 1. Score every VISIBLE / TINY part + K >= 200 refined hard-negative decoys (C1)
+    # 1. Score every VISIBLE / TINY part + K >= 200 refined hard-negative decoys
     raw_info: dict[int, dict[str, Any]] = {}
+    dino_real_embs: dict[int, np.ndarray] = {}
+
     for part in parts:
         st = refined_states[part.part_id]
         if part.visibility_class in ("NOT_VISIBLE", "SPECKLE"):
             continue
-        geom = _extract_part_geometry(warped_id_map, part, st, cad_maps["grad_mag"], H, config)
+        geom = _extract_part_geometry(warped_id_map, part, st, cad_bgr, cad_maps["grad_mag"], H, config)
         if geom is None:
             raw_info[part.part_id] = {
                 "s_edge": 0.0,
                 "s_struct": 0.0,
+                "s_content": 0.0,
                 "s_emb": None,
                 "score": 0.0,
                 "null_pct": 0.0,
@@ -427,8 +491,8 @@ def verify_parts(
             }
             continue
 
-        s_edge, s_struct = _score_at_center(
-            geom, geom["cx"], geom["cy"], real_maps, real_ux, real_uy, config
+        s_edge, s_struct, s_content = _score_at_center(
+            geom, geom["cx"], geom["cy"], real_bgr, real_maps, real_ux, real_uy, config
         )
         s_emb: float | None = None
         if (
@@ -437,9 +501,12 @@ def verify_parts(
             and part.anchor_bbox is not None
             and st.refined_anchor_bbox is not None
         ):
-            s_emb = _dino_similarity(cad_bgr, real_bgr, part.anchor_bbox, st.refined_anchor_bbox, config)
+            e_cad = _dino_embedding(cad_bgr, part.anchor_bbox, config)
+            e_real = _dino_embedding(real_bgr, st.refined_anchor_bbox, config)
+            dino_real_embs[part.part_id] = e_real
+            s_emb = max(0.0, min(1.0, 0.5 * (float(np.dot(e_cad, e_real)) + 1.0)))
 
-        s_k = _combine_subscores(s_edge, s_struct, s_emb, part.visibility_class, config)
+        s_k = _combine_subscores(s_edge, s_struct, s_content, s_emb, part.visibility_class, config)
 
         K = max(200, config.null_decoy_count)
         decoy_scores: list[float] = []
@@ -462,11 +529,9 @@ def verify_parts(
 
         if len(decoy_centers) > 0:
             if part.part_id == parent_id:
-                # For the full parent box, keep shifted centers directly (already shifts >= 40 px)
                 ddx = np.zeros(len(decoy_centers), dtype=np.int32)
                 ddy = np.zeros(len(decoy_centers), dtype=np.int32)
             else:
-                # Give every hard-negative decoy the EXACT SAME [-r_k, r_k]^2 refinement budget!
                 ddx, ddy, _ = search_best_offsets_batch(
                     decoy_centers,
                     geom["b_dx_ref"],
@@ -482,8 +547,10 @@ def verify_parts(
             for idx_k in range(len(decoy_centers)):
                 dcx = float(decoy_centers[idx_k, 0]) + int(ddx[idx_k])
                 dcy = float(decoy_centers[idx_k, 1]) + int(ddy[idx_k])
-                de, ds = _score_at_center(geom, dcx, dcy, real_maps, real_ux, real_uy, config)
-                decoy_scores.append(_combine_subscores(de, ds, None, part.visibility_class, config))
+                de, ds, dc_score = _score_at_center(
+                    geom, dcx, dcy, real_bgr, real_maps, real_ux, real_uy, config
+                )
+                decoy_scores.append(_combine_subscores(de, ds, dc_score, None, part.visibility_class, config))
 
         if decoy_scores:
             arr_d = np.asarray(decoy_scores, dtype=np.float64)
@@ -502,35 +569,43 @@ def verify_parts(
         raw_info[part.part_id] = {
             "s_edge": s_edge,
             "s_struct": s_struct,
+            "s_content": s_content,
             "s_emb": s_emb,
             "score": s_k,
             "null_pct": null_pct,
             "null_z": null_z,
         }
 
-    # 2. Test B (C2): MAD z-score for groups >= 5; relative-deficit + 2-cluster S_edge split for groups 3-4
+    # 2. Test B: MAD z-score for >= 5; S_edge two-cluster gap/split for 3-4; content & DINO sibling checks
     groups: dict[str, list[PartSpec]] = {}
     for part in visible_parts:
         if part.sibling_group:
             groups.setdefault(part.sibling_group, []).append(part)
 
     sibling_z: dict[int, float] = {}
+    dino_sibling_outliers: set[int] = set()
     sibling_split_ids: set[int] = set()
+    content_mismatch_ids: set[int] = set()
     group_max_edge: dict[int, float] = {}
 
     for _, members in groups.items():
         if len(members) < config.sibling_split_min_group_size:
             continue
 
-        # Record strongest sibling S_edge for relative-deficit check (groups >= 3)
         edges_for_group = {m.part_id: float(raw_info[m.part_id]["s_edge"]) for m in members if m.part_id in raw_info}
+        contents_for_group = {m.part_id: float(raw_info[m.part_id]["s_content"]) for m in members if m.part_id in raw_info}
         if not edges_for_group:
             continue
         e_max = max(edges_for_group.values())
+        c_max = max(contents_for_group.values()) if contents_for_group else 0.0
         for m in members:
             group_max_edge[m.part_id] = e_max
 
-        # Compute HOG+gray descriptor distances for diagnostics and >= 5 MAD test
+        if c_max >= 0.40:
+            for pid, c_val in contents_for_group.items():
+                if (c_val / c_max) < config.content_rel_floor:
+                    content_mismatch_ids.add(pid)
+
         descs: list[np.ndarray] = []
         valid_ids: list[int] = []
         for m in members:
@@ -554,7 +629,21 @@ def verify_parts(
             for pid, zval in zip(valid_ids, zs):
                 sibling_z[pid] = float(zval)
 
-        # C2: Groups of 3 to 4 -> relative-deficit and 2-cluster gap test on S_edge
+        # Optional DINOv2 sibling embedding outlier check
+        if config.use_dino:
+            d_ids = [m.part_id for m in members if m.part_id in dino_real_embs]
+            if len(d_ids) >= config.sibling_split_min_group_size:
+                d_mat = np.stack([dino_real_embs[pid] for pid in d_ids], axis=0)
+                d_med = np.median(d_mat, axis=0)
+                d_med /= max(float(np.linalg.norm(d_med)), 1e-9)
+                d_dists = 1.0 - np.dot(d_mat, d_med)  # cosine distance
+                d_med_dist = float(np.median(d_dists))
+                d_mad = max(float(np.median(np.abs(d_dists - d_med_dist))), config.dino_sibling_mad_floor)
+                d_zs = 0.6745 * (d_dists - d_med_dist) / d_mad
+                for pid, dz in zip(d_ids, d_zs):
+                    if float(dz) > config.dino_sibling_z_thresh:
+                        dino_sibling_outliers.add(pid)
+
         if config.sibling_split_min_group_size <= len(members) <= config.sibling_split_max_group_size:
             if e_max >= config.sibling_split_min_ref_edge:
                 sorted_items = sorted(edges_for_group.items(), key=lambda kv: kv[1])
@@ -577,7 +666,6 @@ def verify_parts(
                 if best_cut > 0:
                     for pid, _ in sorted_items[:best_cut]:
                         sibling_split_ids.add(pid)
-                # Also flag any individual member with severe relative deficit vs strongest sibling
                 for pid, e_val in sorted_items:
                     if (e_val / e_max) < config.sibling_rel_edge_floor:
                         sibling_split_ids.add(pid)
@@ -637,15 +725,18 @@ def verify_parts(
         s_k = float(info["score"])
         s_edge = float(info["s_edge"])
         s_struct = float(info["s_struct"])
+        s_content = float(info["s_content"])
+        s_emb = info["s_emb"]
         null_pct = float(info["null_pct"])
         null_z = float(info["null_z"])
 
         sub_scores: dict[str, float] = {
             "S_edge": round(s_edge, 4),
             "S_struct": round(s_struct, 4),
+            "S_content": round(s_content, 4),
         }
-        if info["s_emb"] is not None:
-            sub_scores["S_emb"] = round(float(info["s_emb"]), 4)
+        if s_emb is not None:
+            sub_scores["S_emb"] = round(float(s_emb), 4)
 
         z_val = sibling_z.get(part.part_id)
         e_max = group_max_edge.get(part.part_id)
@@ -654,15 +745,32 @@ def verify_parts(
         is_mad_outlier = (
             z_val is not None
             and group_size >= config.sibling_mad_min_group_size
-            and abs(z_val) > config.sibling_z_thresh
+            and z_val > config.sibling_z_thresh
+        )
+        is_dino_outlier = part.part_id in dino_sibling_outliers or (
+            s_emb is not None and float(s_emb) < config.dino_min_sim
+        )
+        is_content_mismatch = (
+            s_content < config.min_content_abs
+            or part.part_id in content_mismatch_ids
+            or is_dino_outlier
         )
         is_sibling_split = part.part_id in sibling_split_ids
+
         if is_sibling_split:
             flags.append("SIBLING_SPLIT")
+        if is_content_mismatch:
+            flags.append("CONTENT_MISMATCH")
+        if is_dino_outlier:
+            flags.append("DINO_OUTLIER")
         if group_size == config.sibling_weak_group_size:
             flags.append("WEAK_GROUP")
         if part.visibility_class == "TINY":
             flags.append("TINY")
+
+        _, z_present_bkt, edge_floor_bkt = _area_bucket_thresholds(
+            part.anchor_area, w_img, h_img, config
+        )
 
         if align_failed:
             flags.append("ALIGNMENT_FAILED" if alignment.status == "FAILED" else "LOW_ALIGNMENT_CONFIDENCE")
@@ -700,8 +808,7 @@ def verify_parts(
             rel_edge_ok = (s_edge / e_max) >= config.sibling_rel_edge_floor
 
         if part.visibility_class == "TINY":
-            # C4: Stricter TINY ABSENT rule (area & coherence bar); C3 PRESENT needs null_z + S_edge
-            if null_z >= config.tiny_z_present and s_edge >= config.min_edge_abs:
+            if null_z >= config.tiny_z_present and s_edge >= edge_floor_bkt:
                 verdict = "PRESENT"
                 reason = (
                     f"TINY part decisively above hard-negative null "
@@ -711,7 +818,7 @@ def verify_parts(
                 part.anchor_area >= config.tiny_absent_min_anchor_area
                 and part.coherence >= config.tiny_absent_min_coherence
                 and null_z <= config.tiny_z_absent
-                and s_edge < config.min_edge_abs
+                and s_edge < edge_floor_bkt
             ):
                 verdict = "ABSENT"
                 reason = (
@@ -725,9 +832,8 @@ def verify_parts(
                     f"(area={part.anchor_area}, coh={part.coherence:.2f}, null_z={null_z:.2f})."
                 )
         else:
-            # VISIBLE verdict logic (C2 + C3 + C5 residual gate)
-            passes_null = null_z >= config.null_z_present
-            passes_edge_abs = s_edge >= config.min_edge_abs
+            passes_null = null_z >= z_present_bkt
+            passes_edge_abs = s_edge >= edge_floor_bkt
             max_res_px = config.max_present_residual_frac * max(w_img, h_img)
             high_residual = st.refine_residual is not None and st.refine_residual > max_res_px
             if high_residual:
@@ -739,27 +845,40 @@ def verify_parts(
                     verdict = "ABSENT"
                     reason = (
                         f"SIBLING_SPLIT low cluster (S_edge={s_edge:.3f} vs max={e_max:.3f}) "
-                        f"and fails null effect-size floor (null_z={null_z:.2f} < {config.null_z_present:.2f})."
+                        f"and fails null effect-size floor (null_z={null_z:.2f} < {z_present_bkt:.2f})."
                     )
                 else:
                     verdict = "UNCERTAIN"
                     reason = (
-                        f"SIBLING_SPLIT low cluster (S_edge={s_edge:.3f} vs max={e_max:.3f}) "
-                        f"above null floor (null_z={null_z:.2f}); requires check."
+                        f"SIBLING_SPLIT low cluster (S_edge={s_edge:.3f} vs max={e_max:.3f}); "
+                        f"requires check (null_z={null_z:.2f})."
                     )
-            elif passes_null and passes_edge_abs and rel_edge_ok and not is_mad_outlier and not high_residual:
+            elif (
+                passes_null
+                and passes_edge_abs
+                and rel_edge_ok
+                and not is_mad_outlier
+                and not high_residual
+                and not is_content_mismatch
+            ):
                 verdict = "PRESENT"
                 reason = (
-                    f"Passes null effect-size (null_z={null_z:.2f}, pct={null_pct:.1f}%) "
-                    f"and edge floor (S_edge={s_edge:.3f})."
+                    f"Passes area-stratified null (null_z={null_z:.2f} >= {z_present_bkt:.2f}), "
+                    f"edge ({s_edge:.3f}), and content ({s_content:.3f}) checks."
                 )
-            elif (passes_null or null_z > config.null_z_absent) and is_mad_outlier:
+            elif (passes_null or null_z > config.null_z_absent) and (is_mad_outlier or is_content_mismatch):
                 verdict = "UNCERTAIN"
-                flags.append("POSSIBLE_SWAP")
+                if is_mad_outlier or is_dino_outlier:
+                    flags.append("POSSIBLE_SWAP")
                 reason = (
-                    f"Above absent floor (null_z={null_z:.2f}) but MAD sibling outlier (z={z_val:.2f})."
+                    f"Content/sibling mismatch (S_content={s_content:.3f}, z_sib={z_val}, "
+                    f"S_emb={s_emb}); capped to UNCERTAIN."
                 )
-            elif zero_evidence or (null_z <= config.null_z_absent and s_edge < config.min_edge_abs) or (null_z <= config.null_z_absent and is_mad_outlier):
+            elif (
+                zero_evidence
+                or (null_z <= config.null_z_absent and s_edge < edge_floor_bkt)
+                or (null_z <= config.null_z_absent and (is_mad_outlier or is_content_mismatch))
+            ):
                 verdict = "ABSENT"
                 reason = (
                     f"Inside hard-negative null (null_z={null_z:.2f}, pct={null_pct:.1f}%, "
@@ -772,17 +891,16 @@ def verify_parts(
                     f"S_edge={s_edge:.3f}, res={st.refine_residual}); requires visual check."
                 )
 
-        # C4: Confidence from null margin + sibling agreement + alignment quality
         if verdict == "PRESENT":
-            null_margin = min(1.0, 0.4 + 0.6 * max(0.0, (null_z - config.null_z_present) / config.null_z_margin_scale))
+            null_margin = min(1.0, 0.4 + 0.6 * max(0.0, (null_z - z_present_bkt) / config.null_z_margin_scale))
         elif verdict == "ABSENT":
-            null_margin = min(1.0, 0.4 + 0.6 * max(0.0, (config.null_z_present - null_z) / config.null_z_margin_scale))
+            null_margin = min(1.0, 0.4 + 0.6 * max(0.0, (z_present_bkt - null_z) / config.null_z_margin_scale))
         else:
             null_margin = 0.25
 
         if group_size < config.sibling_split_min_group_size or e_max is None:
             sibling_agree = 0.75
-        elif is_sibling_split or is_mad_outlier:
+        elif is_sibling_split or is_mad_outlier or is_content_mismatch:
             sibling_agree = 0.85 if verdict == "ABSENT" else 0.30
         elif group_size >= config.sibling_mad_min_group_size and z_val is not None:
             sibling_agree = max(0.25, 1.0 - min(1.0, abs(z_val) / config.sibling_z_thresh))

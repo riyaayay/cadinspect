@@ -10,6 +10,7 @@ import numpy as np
 
 from cad_inspect.config import InspectConfig
 from cad_inspect.mask_utils import warp_id_mask
+from cad_inspect.preprocess import effective_edge_sigma
 from cad_inspect.schemas import AlignmentResult, PartSpec
 
 
@@ -63,7 +64,8 @@ def _eval_shift_batch(
 
     d_val = dist_tf[sy_c, sx_c]
     cos_align = np.abs(c_ux[None, :] * real_ux[sy_c, sx_c] + c_uy[None, :] * real_uy[sy_c, sx_c])
-    orient_edge = np.exp(-d_val / max(1e-3, float(config.edge_sigma_px))) * cos_align
+    sigma = max(1e-3, effective_edge_sigma(w_img, h_img, config))
+    orient_edge = np.exp(-d_val / sigma) * cos_align
     grad_val = real_grad[sy_c, sx_c]
 
     w_inb = inb.astype(np.float32)

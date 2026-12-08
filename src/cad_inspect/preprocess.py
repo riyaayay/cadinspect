@@ -9,6 +9,18 @@ from cad_inspect.config import InspectConfig
 from cad_inspect.schemas import ExclusionZone, PartSpec
 
 
+def effective_edge_tol(w: int, h: int, config: InspectConfig) -> float:
+    """Scale edge tolerance proportionally for resolutions above `edge_tol_ref_long_side`."""
+    scale = max(1.0, float(max(w, h)) / float(config.edge_tol_ref_long_side))
+    return float(config.edge_tol_px * scale)
+
+
+def effective_edge_sigma(w: int, h: int, config: InspectConfig) -> float:
+    """Scale edge distance decay sigma proportionally with image resolution."""
+    scale = max(1.0, float(max(w, h)) / float(config.edge_tol_ref_long_side))
+    return float(config.edge_sigma_px * scale)
+
+
 def drop_alpha_array(img: np.ndarray) -> tuple[np.ndarray, int]:
     """Drop alpha channel from BGRA image and return (bgr, n_alpha_lt_255)."""
     if img.ndim == 2:

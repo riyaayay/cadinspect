@@ -1,10 +1,11 @@
-"""C6 Validation Protocol: Leave-one-case-out check + synthetic ablations on clean images.
+"""C6/M9 Validation Protocol: area-stratified LOCO folds + synthetic ablations (torch-free & --use-dino).
 
 Keeps TestImage* and TestCase2 strictly read-only (never tunes thresholds on them).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -43,7 +44,6 @@ def _swap_part_patch(real_bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> n
     x, y, bw, bh = bbox
     cx, cy = x + bw // 2, y + bh // 2
     r = max(12, min(bw, bh) // 3)
-    # Paint over original bolt and draw a flat dark-rimmed square disc
     cv2.circle(out, (cx, cy), max(bw, bh) // 2 + 6, (120, 122, 124), -1)
     cv2.rectangle(out, (cx - r, cy - r), (cx + r, cy + r), (75, 75, 75), -1)
     cv2.rectangle(out, (cx - r, cy - r), (cx + r, cy + r), (210, 210, 210), 2)
@@ -63,76 +63,160 @@ def _blur_part_patch(real_bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> n
     return out
 
 
+def _vis_stats(parts, results) -> dict[str, Any]:
+    vis_ids = {p.part_id for p in parts if p.visibility_class == "VISIBLE"}
+    vis = [r for r in results if r.part_id in vis_ids]
+    n_vis = len(vis)
+    n_pres = sum(1 for r in vis if r.verdict == "PRESENT")
+    n_abs = sum(1 for r in vis if r.verdict == "ABSENT")
+    n_unc = sum(1 for r in vis if r.verdict == "UNCERTAIN")
+    cov = (n_pres + n_abs) / max(1, n_vis)
+    return {
+        "visible": n_vis,
+        "present": n_pres,
+        "absent": n_abs,
+        "uncertain": n_unc,
+        "coverage": round(cov, 4),
+    }
+
+
+def _derive_fold_b_config(base_cfg: InspectConfig, parts_tc2, res_tc2, img_w: int, img_h: int) -> tuple[InspectConfig, dict[str, float]]:
+    """Derive area-stratified null_z_present floors strictly from clean fitted TestCase2 VISIBLE parts."""
+    clean_fitted_tc2 = {2, 15, 19, 28, 29, 32}
+    area_map = {p.part_id: p.anchor_area for p in parts_tc2}
+    by_res = {r.part_id: r for r in res_tc2}
+    bucket_zs: dict[str, list[float]] = {"small": [], "medium": [], "large": []}
+    for pid in clean_fitted_tc2:
+        r = by_res[pid]
+        frac = area_map[pid] / max(1.0, float(img_w * img_h))
+        if frac < base_cfg.bucket_small_max_frac:
+            bkt = "small"
+        elif frac < base_cfg.bucket_medium_max_frac:
+            bkt = "medium"
+        else:
+            bkt = "large"
+        if r.null_z is not None:
+            bucket_zs[bkt].append(float(r.null_z))
+
+    # Conservative transfer factor (0.5 * min clean z, bounded to [1.1, 2.2]) without touching root
+    derived: dict[str, float] = {}
+    for bkt in ("small", "medium", "large"):
+        if bucket_zs[bkt]:
+            z_floor = round(min(2.2, max(1.1, 0.5 * min(bucket_zs[bkt]))), 2)
+        else:
+            z_floor = getattr(base_cfg, f"null_z_present_{bkt}")
+        derived[f"null_z_present_{bkt}"] = z_floor
+
+    return base_cfg.model_copy(update=derived), derived
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Run LOCO + synthetic ablations validation.")
+    parser.add_argument("--dino-swap-only", action="store_true", help="Run clean baselines + sibling_swap ablations with --use-dino.")
+    parser.add_argument("--out-json", type=Path, default=None, help="Optional path to save JSON results.")
+    args = parser.parse_args()
+
     data_dir = Path("AI_sample_CAD")
     if not data_dir.is_dir():
         print("AI_sample_CAD not found.", file=sys.stderr)
         return 1
 
-    cfg = InspectConfig()
-    # Load both clean reference cases
+    cfg = InspectConfig(use_dino=args.dino_swap_only)
     b_root, cad_root, id_root, _ = load_case_bundle(data_dir, cfg, case_id="root")
     real_root, _ = load_bgr_drop_alpha(data_dir / "BG_00.png")
 
     b_tc2, cad_tc2, id_tc2, _ = load_case_bundle(data_dir / "TestCase2", cfg, case_id="TestCase2")
     real_tc2, _ = load_bgr_drop_alpha(data_dir / "TestCase2" / "BG_00.png")
 
-    # 1. Leave-one-case-out (LOCO) evaluation
-    print("=== C6 Leave-One-Case-Out (LOCO) ===", flush=True)
-    _, res_root = _run_image_mem(cad_root, id_root, b_root.parts, real_root, cfg)
-    vis_root_ids = {p.part_id for p in b_root.parts if p.visibility_class == "VISIBLE"}
-    root_vis = [r for r in res_root if r.part_id in vis_root_ids]
-    print(
-        f"Fold A (cfg calibrated on root -> eval read-only TestCase2): "
-        f"root VISIBLE PRESENT={sum(r.verdict=='PRESENT' for r in root_vis)}/{len(root_vis)}, "
-        f"ABSENT={sum(r.verdict=='ABSENT' for r in root_vis)}"
-    )
-
-    _, res_tc2 = _run_image_mem(cad_tc2, id_tc2, b_tc2.parts, real_tc2, cfg)
-    by_tc2 = {r.part_id: r for r in res_tc2}
-    print(
-        f"  TestCase2 Bolts_M8: 28={by_tc2[28].verdict}, 29={by_tc2[29].verdict}, "
-        f"30={by_tc2[30].verdict}({by_tc2[30].flags}), 31={by_tc2[31].verdict}({by_tc2[31].flags})"
-    )
-
-    # Fold B: threshold derived solely from TestCase2 clean fitted bolts (min null_z among clean fitted VISIBLE = 3.30 -> z_thresh=2.0)
-    cfg_fold_b = cfg.model_copy(update={"null_z_present": 2.0})
-    _, res_root_b = _run_image_mem(cad_root, id_root, b_root.parts, real_root, cfg_fold_b)
-    root_vis_b = [r for r in res_root_b if r.part_id in vis_root_ids]
-    print(
-        f"Fold B (z_present=2.0 from TestCase2 clean bolts -> eval root BG_00): "
-        f"PRESENT={sum(r.verdict=='PRESENT' for r in root_vis_b)}/{len(root_vis_b)}, "
-        f"ABSENT={sum(r.verdict=='ABSENT' for r in root_vis_b)}, "
-        f"UNCERTAIN={sum(r.verdict=='UNCERTAIN' for r in root_vis_b)}"
-    )
-
-    # 2. Synthetic ablations on clean images (root BG_00.png & TestCase2 BG_00.png fitted parts)
-    print("\n=== C6 Synthetic Ablations on Clean Images ===", flush=True)
     align_r, res_r_base = _run_image_mem(cad_root, id_root, b_root.parts, real_root, cfg)
     H_r = np.asarray(align_r.H, dtype=np.float64)
     by_r_base = {r.part_id: r for r in res_r_base}
+    root_stats = _vis_stats(b_root.parts, res_r_base)
 
     align_t, res_t_base = _run_image_mem(cad_tc2, id_tc2, b_tc2.parts, real_tc2, cfg)
     H_t = np.asarray(align_t.H, dtype=np.float64)
     by_t_base = {r.part_id: r for r in res_t_base}
+    tc2_stats = _vis_stats(b_tc2.parts, res_t_base)
 
-    # Test targets: clean fitted hex nuts on root (23, 24, 25) and clean fitted bolts on TestCase2 (28, 29)
-    ablation_records: list[dict[str, Any]] = []
+    output_payload: dict[str, Any] = {
+        "use_dino": args.dino_swap_only,
+        "root_baseline": root_stats,
+        "tc2_baseline": tc2_stats,
+    }
+
+    if not args.dino_swap_only:
+        print("=== M9 Leave-One-Case-Out (LOCO, torch-free) ===", flush=True)
+        print(f"Fold A [cal on root -> eval read-only TestCase2]:", flush=True)
+        print(f"  root BG_00 (in-sample): {root_stats}", flush=True)
+        print(
+            f"  TestCase2 BG_00 (LOCO): {tc2_stats} | "
+            f"Bolts_M8: 28={by_t_base[28].verdict}, 29={by_t_base[29].verdict}, "
+            f"30={by_t_base[30].verdict}({by_t_base[30].flags}), 31={by_t_base[31].verdict}({by_t_base[31].flags})",
+            flush=True,
+        )
+
+        # Stratified Fold B derived strictly from TestCase2 clean fitted parts -> evaluated on root BG_00
+        th_t, tw_t = real_tc2.shape[:2]
+        cfg_fold_b, derived_b = _derive_fold_b_config(cfg, b_tc2.parts, res_t_base, tw_t, th_t)
+        _, res_root_b = _run_image_mem(cad_root, id_root, b_root.parts, real_root, cfg_fold_b)
+        fold_b_stats = _vis_stats(b_root.parts, res_root_b)
+        print(f"Fold B [stratified z from TestCase2 {derived_b} -> eval root BG_00 (LOCO)]: {fold_b_stats}", flush=True)
+
+        # Threshold trade-off table on root/BG_00 negative control
+        print("\n=== Negative Control Coverage Trade-off (root/BG_00.png) ===", flush=True)
+        tradeoff: list[dict[str, Any]] = []
+        for z_sm, z_md, z_lg, c_rel in [
+            (1.0, 1.2, 1.5, 0.45),
+            (1.2, 1.5, 2.0, 0.50),
+            (1.5, 2.0, 2.0, 0.50),
+            (2.0, 2.0, 2.0, 0.65),
+        ]:
+            cfg_sw = cfg.model_copy(
+                update={
+                    "null_z_present_small": z_sm,
+                    "null_z_present_medium": z_md,
+                    "null_z_present_large": z_lg,
+                    "content_rel_floor": c_rel,
+                }
+            )
+            _, r_sw = _run_image_mem(cad_root, id_root, b_root.parts, real_root, cfg_sw)
+            st_sw = _vis_stats(b_root.parts, r_sw)
+            row = {"z_small": z_sm, "z_med": z_md, "z_large": z_lg, "content_rel": c_rel, **st_sw}
+            tradeoff.append(row)
+            print(f"  {row}", flush=True)
+
+        output_payload["fold_a_tc2"] = tc2_stats
+        output_payload["fold_b_derived"] = derived_b
+        output_payload["fold_b_root"] = fold_b_stats
+        output_payload["tradeoff_root"] = tradeoff
+    else:
+        print("=== M9 --use-dino Baselines & Sibling-Swap Ablation ===", flush=True)
+        print(f"  root BG_00 (DINOv2):      {root_stats}", flush=True)
+        print(f"  TestCase2 BG_00 (DINOv2): {tc2_stats}", flush=True)
+
+    print("\n=== Synthetic Ablations ===", flush=True)
+    vis_root_ids = {p.part_id for p in b_root.parts if p.visibility_class == "VISIBLE"}
     ablation_specs = [
         ("root/BG_00", cad_root, id_root, b_root.parts, real_root, H_r, by_r_base, vis_root_ids, [23, 24, 25]),
         ("TestCase2/BG_00", cad_tc2, id_tc2, b_tc2.parts, real_tc2, H_t, by_t_base, {2, 15, 19, 28, 29, 32}, [28, 29]),
     ]
 
+    ablation_records: list[dict[str, Any]] = []
     for cname, cad_b, id_m, parts, real_b, H_mat, base_by, clean_vis_ids, targets in ablation_specs:
         for pid in targets:
             bbox = base_by[pid].bbox_real
             if bbox is None:
                 continue
-            for kind, img_abl in [
-                ("paint_over", _paint_over_part(real_b, id_m, H_mat, pid)),
-                ("sibling_swap", _swap_part_patch(real_b, bbox)),
-                ("local_blur", _blur_part_patch(real_b, bbox)),
-            ]:
+            cases_to_run = (
+                [("sibling_swap", _swap_part_patch(real_b, bbox))]
+                if args.dino_swap_only
+                else [
+                    ("paint_over", _paint_over_part(real_b, id_m, H_mat, pid)),
+                    ("sibling_swap", _swap_part_patch(real_b, bbox)),
+                    ("local_blur", _blur_part_patch(real_b, bbox)),
+                ]
+            )
+            for kind, img_abl in cases_to_run:
                 _, res_a = _run_image_mem(cad_b, id_m, parts, img_abl, cfg)
                 by_a = {r.part_id: r for r in res_a}
                 target_v = by_a[pid].verdict
@@ -148,32 +232,38 @@ def main() -> int:
                     "ablation": kind,
                     "target_verdict": target_v,
                     "detected_non_present": detected,
+                    "flags": by_a[pid].flags,
+                    "sibling_z": by_a[pid].sibling_z,
+                    "S_emb": by_a[pid].sub_scores.get("S_emb"),
                     "untouched_false_absent": untouched_false_absent,
                     "untouched_total": len(clean_vis_ids) - 1,
                 }
                 ablation_records.append(rec)
                 print(
-                    f"  {cname:<16s} pid={pid:2d} {kind:<13s} -> verdict={target_v:<9s} "
-                    f"detected={str(detected):<5s} false_absent={untouched_false_absent}/{len(clean_vis_ids)-1}",
+                    f"  {cname:<16s} pid={pid:2d} {kind:<13s} -> {target_v:<9s} "
+                    f"det={str(detected):<5s} z_sib={str(by_a[pid].sibling_z):<6s} "
+                    f"flags={by_a[pid].flags} fa={untouched_false_absent}/{len(clean_vis_ids)-1}",
                     flush=True,
                 )
 
     total_ab = len(ablation_records)
     total_det = sum(1 for r in ablation_records if r["detected_non_present"])
-    total_strict_abs = sum(1 for r in ablation_records if r["target_verdict"] == "ABSENT")
     total_fa = sum(r["untouched_false_absent"] for r in ablation_records)
     total_untouched = sum(r["untouched_total"] for r in ablation_records)
     print(
-        f"\nSummary: non-PRESENT recall={total_det}/{total_ab} ({100*total_det/total_ab:.1f}%), "
-        f"strict ABSENT={total_strict_abs}/{total_ab}, "
-        f"untouched false-absent={total_fa}/{total_untouched} ({100*total_fa/max(1,total_untouched):.2f}%)"
+        f"\nSummary ({'DINOv2 swap-only' if args.dino_swap_only else 'torch-free'}): "
+        f"non-PRESENT recall={total_det}/{total_ab} ({100*total_det/max(1,total_ab):.1f}%), "
+        f"untouched false-absent={total_fa}/{total_untouched}",
+        flush=True,
     )
+    output_payload["ablations"] = ablation_records
 
-    out_path = Path("outputs/validation_loco_ablations.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(ablation_records, indent=2), encoding="utf-8")
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(output_payload, indent=2), encoding="utf-8")
+
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

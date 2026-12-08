@@ -243,3 +243,63 @@ def test_pipeline_unrelated_image_caps_verdicts_and_exits_2(tmp_path: Path) -> N
     assert rep["alignment"]["status"] == "FAILED"
     for p in rep["parts"]:
         assert p["verdict"] == "UNCERTAIN"
+
+
+def test_area_bucket_stratification_and_content_mismatch() -> None:
+    from cad_inspect.verify import _area_bucket_thresholds
+
+    cfg = InspectConfig(r_merge_ref_width=320, r_merge_px=6, anchor_min_visible=150, anchor_min_tiny=30)
+    bkt_s, z_s, e_s = _area_bucket_thresholds(400, 1000, 1000, cfg)
+    bkt_m, z_m, e_m = _area_bucket_thresholds(5000, 1000, 1000, cfg)
+    bkt_l, z_l, e_l = _area_bucket_thresholds(30000, 1000, 1000, cfg)
+    assert (bkt_s, z_s, e_s) == ("small", cfg.null_z_present_small, cfg.min_edge_abs_small)
+    assert (bkt_m, z_m, e_m) == ("medium", cfg.null_z_present_medium, cfg.min_edge_abs_medium)
+    assert (bkt_l, z_l, e_l) == ("large", cfg.null_z_present_large, cfg.min_edge_abs_large)
+
+    # Strong rotated mismatch inside CAD bbox (different orientation -> low S_content -> CONTENT_MISMATCH)
+    cad, id_map, parts, real = _make_multi_bolt_scene()
+    # Paint diagonal bar on real bolt 4 that breaks rotational/content HOG vs CAD circle-on-bg
+    cv2.circle(real, (90, 230), 22, (120, 120, 120), -1)
+    cv2.line(real, (74, 214), (106, 246), (255, 255, 255), 5)
+    align, cm, rm = register_case(cad, id_map, parts, real, cfg)
+    warped, st = refine_parts(id_map, parts, align, rm, cfg)
+    res = verify_parts(cad, real, parts, align, warped, st, cm, rm, cfg)
+    by_id = {r.part_id: r for r in res}
+    assert by_id[2].verdict == "PRESENT"
+    assert "S_content" in by_id[2].sub_scores
+    assert by_id[4].verdict in ("UNCERTAIN", "ABSENT")
+
+
+def test_use_dino_flag_mocked_outlier_and_onesided_check(monkeypatch) -> None:
+    import cad_inspect.verify as vmod
+
+    cfg = InspectConfig(
+        r_merge_ref_width=320,
+        r_merge_px=6,
+        anchor_min_visible=150,
+        anchor_min_tiny=30,
+        use_dino=True,
+    )
+    cad, id_map, parts, real = _make_multi_bolt_scene()
+    align, cm, rm = register_case(cad, id_map, parts, real, cfg)
+    warped, st = refine_parts(id_map, parts, align, rm, cfg)
+
+    # Return orthogonal DINO embedding ONLY for real bolt 4 (cx~90, cy~230); others share unit[0]
+    def _fake_dino(img, bbox, _cfg):
+        bx, by, bw, bh = bbox
+        cx, cy = bx + bw / 2.0, by + bh / 2.0
+        vec = np.zeros(8, dtype=np.float64)
+        if img is real and abs(cx - 90.0) < 30.0 and abs(cy - 230.0) < 30.0:
+            vec[1] = 1.0
+        else:
+            vec[0] = 1.0
+        return vec
+
+    monkeypatch.setattr(vmod, "_dino_embedding", _fake_dino)
+    res = vmod.verify_parts(cad, real, parts, align, warped, st, cm, rm, cfg)
+    by_id = {r.part_id: r for r in res}
+    assert by_id[2].sub_scores.get("S_emb") == 1.0
+    assert by_id[2].verdict == "PRESENT"
+    assert by_id[4].sub_scores.get("S_emb") == 0.5
+    assert "DINO_OUTLIER" in by_id[4].flags
+    assert by_id[4].verdict in ("UNCERTAIN", "ABSENT")

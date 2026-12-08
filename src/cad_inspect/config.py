@@ -86,15 +86,33 @@ class InspectConfig(BaseModel):
     refine_offset_penalty: float = 1e-4
     erode_px: int = 2
 
-    # S4: Presence Engine (C1-C4)
+    # S4: Presence Engine (C1-C4 + M9 stratification & content-match)
     weight_edge: float = 0.45
-    weight_struct: float = 0.25
+    weight_struct: float = 0.20
+    weight_content: float = 0.25
     weight_emb: float = 0.30
     edge_tol_px: float = 4.0
     edge_sigma_px: float = 2.5
+    edge_tol_ref_long_side: int = 2902
     edge_orient_cos_min: float = 0.5
-    dino_crop_scale: float = 3.0
+    content_hog_size: int = 32
+    content_hog_bins: int = 8
+    min_content_abs: float = 0.25
+    content_rel_floor: float = 0.50
+    dino_crop_scale: float = 1.3
     dino_input_size: int = 224
+    dino_min_sim: float = 0.65
+    dino_sibling_mad_floor: float = 0.04
+    dino_sibling_z_thresh: float = 3.0
+
+    bucket_small_max_frac: float = 0.001
+    bucket_medium_max_frac: float = 0.02
+    null_z_present_small: float = 1.2
+    null_z_present_medium: float = 1.5
+    null_z_present_large: float = 2.0
+    min_edge_abs_small: float = 0.08
+    min_edge_abs_medium: float = 0.05
+    min_edge_abs_large: float = 0.05
 
     null_decoy_count: int = 200
     null_decoy_hard_frac: float = 0.25
@@ -116,7 +134,7 @@ class InspectConfig(BaseModel):
     sibling_gray_weight: float = 0.30
     sibling_gray_size: int = 16
     sibling_mad_floor: float = 0.05
-    sibling_z_thresh: float = 3.5
+    sibling_z_thresh: float = 2.2
 
     edge_zero_floor: float = 0.01
     struct_zero_floor: float = 0.15
